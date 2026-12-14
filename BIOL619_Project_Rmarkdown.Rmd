@@ -1,0 +1,514 @@
+---
+title: "Identifying Hematological Phenotypes: Exploring Biological Variation in Routine Blood Measurements"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Abstract
+
+Routine blood counts are read against population reference ranges, which ignore differences between people. Using 2017-2018 NHANES data from 4788 adults, we asked what explains variation in CBC measurements and whether multivariate CBC profiles form distinct phenotypes. Adding smoking, BMI, and CRP to age, sex, and race/ethnicity raised test-set R² most for WBC and neutrophils and a random forest did no better than the linear model. K-means found two clusters (silhouette = 0.21; ARI = 0.98) that differed mainly in WBC and neutrophils, and also in BMI, CRP, smoking, and chronic conditions, but they were not clearly separated. Blood counts vary with lifestyle and inflammation, but CBC data alone showed a gradient, not discrete phenotypes.
+
+# Introduction & Background
+
+The complete blood count (CBC) is one of the most common lab tests in clinical practice. It gives a snapshot of circulating blood cells, including white blood cells and their subtypes, red blood cells, and platelets, and so reflects immune activity, oxygen transport, inflammation, and clotting. Even so, CBC results are usually read against population-based reference intervals, which don’t really account for how much people differ from one another. Recent work shows that CBC values are stable within a person, and that healthy adults can have very different individual setpoints [1]. Comparisons of personalized and population-based reference intervals also suggest that relying only on population-wide ranges can be misleading for an individual patient [2]. 
+
+If we want to move toward more personalized interpretation of lab results, we first need to know where this individual variation comes from. Age, sex, and race/ethnicity are already linked to differences in white blood cell and neutrophil distributions in nationally representative samples [3]. Smoking, higher BMI, and elevated C-reactive protein (CRP) are associated with higher white blood cell counts, though the strength of these links differs by cell type [4]. Taken together, this suggests that blood composition reflects many overlapping physiological and environmental influences, and mapping those influences is a useful first step. 
+
+Most analyses, however, look at one CBC measurement at a time. That can hide how different cell populations relate to each other, and it ignores the possibility that people fall into broader multivariate profiles. Two people can have the same total white blood cell count but very different mixes of neutrophils, lymphocytes, and other subtypes. Unsupervised clustering is a good fit for this problem because it groups people with similar combinations of measurements without needing predefined diagnostic categories. Clustering routine biomedical measurements has already revealed patient groups with distinct clinical and biological characteristics [5]. It is still unclear whether similar structure shows up in CBC data from the general population. 
+
+The National Health and Nutrition Examination Survey (NHANES) gives us a large, nationally representative sample of the U.S. population to address this. By combining CBC data with demographic, lifestyle, and health information, we will look at which factors are associated with variation in blood composition and whether broader hematological phenotypes can be found. This is an exploratory project, so we are not trying to build clinically actionable categories. Our goal is to find associations worth following up in future work on personalized interpretation of routine labs. 
+
+This study had two aims, each paired with a hypothesis. The first aim was to find out which demographic, lifestyle, and health-related factors explain variation in individual CBC measurements. We hypothesized that sex would be one of the strongest predictors of hemoglobin and RBC count, because of well known male-female differences in red cell mass [6]. We also hypothesized that smoking, BMI, and CRP would explain additional variation in total WBC and neutrophil counts beyond age, sex, and race/ethnicity, since all three are linked to chronic low-grade inflammation and higher white cell counts [4]. The second aim was to find out whether multivariate CBC profiles form distinct hematological phenotypes. We hypothesized that clustering CBC measurements would give reproducible clusters that differ in smoking, BMI, CRP, and chronic disease prevalence. We also hypothesized that these clusters would capture relationships between cell populations that single measurements miss. This was based on earlier work where clustering routine biomarkers separated patient groups [5], and on the fact that two people can have the same total WBC but very different cell mixes. 
+
+# Methods and materials
+
+All analyses were done in R using haven, dplyr, tidyr, ggplot2, patchwork, randomForest, cluster, mclust, and gtsummary, with a random seed of 123. The seed is set once, so the chunks should be run in order to reproduce the reported numbers.
+
+```{r libraries}
+library(haven)        # read_xpt() for NHANES files
+library(dplyr)        # data manipulation
+library(tidyr)        # pivot_longer(), pivot_wider()
+library(ggplot2)      # figures
+library(patchwork)    # combine panels into one figure
+library(randomForest) # random forest models
+library(cluster)      # silhouette()
+library(mclust)       # adjustedRandIndex()
+library(gtsummary)    # Table 2 (also needs the gt package installed)
+
+set.seed(123)
+```
+
+```{r figure-settings}
+# Color-blind-friendly colors (Okabe-Ito palette)
+sex_colors     <- c("Male" = "#0072B2", "Female" = "#E69F00")
+race_colors    <- c("#E69F00", "#56B4E9", "#009E73", "#0072B2", "#D55E00", "#CC79A7")
+model_colors   <- c("Linear (demographics)" = "#0072B2",
+                    "Linear (full)"         = "#E69F00",
+                    "Random forest (full)"  = "#009E73")
+cluster_colors <- c("#0072B2", "#E69F00", "#009E73", "#CC79A7",
+                    "#56B4E9", "#D55E00", "#F0E442", "#999999")
+
+# One theme for every figure
+theme_set(theme_minimal(base_size = 12))
+theme_update(strip.text = element_text(face = "bold"),
+             plot.tag   = element_text(face = "bold"))
+```
+
+## Data and variables
+
+We used the 2017-2018 NHANES cycle [7]. The demographics, CBC, diabetes, recent tobacco use, medical conditions, weight history, and high-sensitivity CRP files were merged by participant ID (SEQN). Only adults aged 18 and older were included, because the smoking and weight questions are not asked of young children and pediatric blood counts differ from adult counts. Nine CBC measurements were used: total WBC, neutrophils, lymphocytes, monocytes, eosinophils, basophils, RBC, hemoglobin, and platelets. Other variables were age, sex, race/ethnicity, tobacco use in the last five days, BMI, CRP, and chronic disease. BMI was calculated from self-reported height and weight, and implausible values (below 10 or above 80) were set to missing. CRP was log-transformed because it is right skewed. Chronic disease was the number of self-reported conditions out of eight (asthma, heart failure, coronary heart disease, heart attack, stroke, COPD, cancer, and diabetes), and participants with at least one were coded as having a chronic condition.
+
+```{r load-data}
+# The NHANES .xpt files are expected in the working directory
+demographics <- read_xpt("DEMO_J.xpt")     # age, sex, race/ethnicity
+blood_data   <- read_xpt("CBC_J.xpt")      # complete blood count
+diabetes     <- read_xpt("DIQ_J.xpt")      # diabetes
+smoking      <- read_xpt("SMQRTU_J.xpt")   # recent tobacco use
+medical      <- read_xpt("MCQ_J.xpt")      # medical conditions
+weight       <- read_xpt("WHQ_J.xpt")      # self-reported height and weight
+crp          <- read_xpt("HSCRP_J.xpt")    # high-sensitivity CRP
+```
+
+```{r demographics-and-cbc}
+# Demographics and CBC, with readable names for the variables we use
+nhanes <- inner_join(demographics, blood_data, by = "SEQN") %>%
+  transmute(
+    SEQN,
+    Age         = RIDAGEYR,
+    Sex         = factor(RIAGENDR, levels = c(1, 2), labels = c("Male", "Female")),
+    Race        = factor(RIDRETH3,
+                         levels = c(1, 2, 3, 4, 6, 7),
+                         labels = c("Mexican American", "Other Hispanic",
+                                    "Non-Hispanic White", "Non-Hispanic Black",
+                                    "Non-Hispanic Asian", "Other / Multiracial")),
+    WBC         = LBXWBCSI,
+    Neutrophils = LBDNENO,
+    Lymphocytes = LBDLYMNO,
+    Monocytes   = LBDMONO,
+    Eosinophils = LBDEONO,
+    Basophils   = LBDBANO,
+    RBC         = LBXRBCSI,
+    Hemoglobin  = LBXHGB,
+    Platelets   = LBXPLTSI
+  )
+```
+
+```{r lifestyle-and-health}
+# Smoking: SMQ681 = tobacco use in the last 5 days (1 = yes, 2 = no)
+# Refused / don't know codes (7, 9) become NA automatically
+smoking_small <- smoking %>%
+  transmute(SEQN, Smoker = factor(SMQ681, levels = c(2, 1), labels = c("No", "Yes")))
+
+# BMI from self-reported height (inches) and weight (pounds)
+# 7777 and 9999 mean "refused" or "don't know", so they are set to NA
+weight_small <- weight %>%
+  mutate(
+    height_in = ifelse(WHD010 %in% c(7777, 9999), NA, WHD010),
+    weight_lb = ifelse(WHD020 %in% c(7777, 9999), NA, WHD020),
+    BMI       = 703 * weight_lb / height_in^2,
+    BMI       = ifelse(BMI < 10 | BMI > 80, NA, BMI)   # implausible values
+  ) %>%
+  select(SEQN, BMI)
+
+# CRP (mg/L) is right skewed, so it is log-transformed
+crp_small <- crp %>%
+  transmute(SEQN, CRP = LBXHSCRP, log_CRP = log(LBXHSCRP))
+
+# Chronic conditions: count of "yes" (1) answers out of eight conditions
+conditions <- medical %>%
+  select(SEQN, MCQ010, MCQ160B, MCQ160C, MCQ160E, MCQ160F, MCQ160O, MCQ220) %>%
+  left_join(select(diabetes, SEQN, DIQ010), by = "SEQN") %>%
+  mutate(
+    Chronic_Count = rowSums(across(-SEQN, ~ .x == 1), na.rm = TRUE),
+    Any_Chronic   = factor(ifelse(Chronic_Count > 0, "Yes", "No"), levels = c("No", "Yes"))
+  ) %>%
+  select(SEQN, Any_Chronic)
+
+# Merge everything by SEQN and keep adults only
+nhanes_all <- nhanes %>%
+  left_join(smoking_small, by = "SEQN") %>%
+  left_join(weight_small,  by = "SEQN") %>%
+  left_join(crp_small,     by = "SEQN") %>%
+  left_join(conditions,    by = "SEQN") %>%
+  filter(Age >= 18)
+
+# The nine CBC measurements used throughout
+blood_vars <- c("WBC", "Neutrophils", "Lymphocytes", "Monocytes", "Eosinophils",
+                "Basophils", "RBC", "Hemoglobin", "Platelets")
+```
+
+## Outliers and missing data
+
+A participant was excluded if any of the nine CBC values fell outside Q1 − 1.5 × IQR or Q3 + 1.5 × IQR for that measurement (745 participants removed, 4788 remaining). We did this so a few extreme values would not dominate the regression and k-means results.
+
+```{r remove-outliers}
+# TRUE for values outside the 1.5 * IQR fences of that measurement
+is_outlier <- function(x) {
+  q     <- quantile(x, c(0.25, 0.75), na.rm = TRUE)
+  fence <- 1.5 * (q[2] - q[1])
+  !is.na(x) & (x < q[1] - fence | x > q[2] + fence)
+}
+
+# Participants with at least one outlying CBC value
+outlier_ids <- nhanes_all %>%
+  filter(if_any(all_of(blood_vars), is_outlier)) %>%
+  pull(SEQN)
+
+nhanes_all <- nhanes_all %>% filter(!SEQN %in% outlier_ids)
+
+cat("Participants removed:", length(outlier_ids), "\n")
+cat("Participants remaining:", nrow(nhanes_all), "\n")
+
+# Missing values per variable
+colSums(is.na(nhanes_all))
+```
+
+## Aim 1
+
+Seven outcomes were modeled: WBC, neutrophils, hemoglobin, RBC, platelets, eosinophils, and basophils, all on their original scale. Participants were randomly split into training (70%) and testing (30%) sets. For each outcome we fit a demographic linear model (age, sex, race/ethnicity) and a full linear model that added smoking, BMI, and log CRP. The added explanatory value of the extra predictors was assessed with the change in R². A random forest with the full predictor set (200 trees) was also trained for each outcome, to examine potential nonlinear effects within the variables [8]. Models were compared using test-set R² and RMSE, and variable importance (increase in node purity) was examined for WBC and Neutrophils.
+
+```{r aim1-split}
+outcomes        <- c("WBC", "Neutrophils", "Hemoglobin", "RBC", "Platelets",
+                     "Eosinophils", "Basophils")
+demo_predictors <- c("Age", "Sex", "Race")
+predictors      <- c(demo_predictors, "Smoker", "BMI", "log_CRP")
+
+# Complete cases only, so every model uses exactly the same people
+model_data <- nhanes_all %>%
+  select(all_of(outcomes), all_of(predictors)) %>%
+  na.omit()
+
+# 70% training / 30% testing split
+train_rows <- sample(1:nrow(model_data), size = 0.7 * nrow(model_data))
+train <- model_data[train_rows, ]
+test  <- model_data[-train_rows, ]
+
+# Performance metrics
+rmse      <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+r_squared <- function(actual, predicted) {
+  1 - sum((actual - predicted)^2) / sum((actual - mean(actual))^2)
+}
+```
+
+```{r aim1-models}
+# For each outcome: fit the three models on the training data and score them on the test data
+performance <- data.frame()
+
+for (y in outcomes) {
+  lm_demo <- lm(reformulate(demo_predictors, y), data = train)
+  lm_full <- lm(reformulate(predictors, y),      data = train)
+  rf_full <- randomForest(reformulate(predictors, y), data = train, ntree = 200)
+
+  predictions <- list("Linear (demographics)" = predict(lm_demo, newdata = test),
+                      "Linear (full)"         = predict(lm_full, newdata = test),
+                      "Random forest (full)"  = predict(rf_full, newdata = test))
+
+  performance <- rbind(performance, data.frame(
+    Outcome = y,
+    Model   = names(predictions),
+    RMSE    = sapply(predictions, function(p) rmse(test[[y]], p)),
+    R2      = sapply(predictions, function(p) r_squared(test[[y]], p)),
+    row.names = NULL
+  ))
+}
+
+performance$Outcome <- factor(performance$Outcome, levels = outcomes)
+```
+
+```{r aim1-r2-added}
+# Unique contribution of each predictor to hemoglobin and RBC:
+# drop one predictor at a time and record the loss in training-set R2
+r2_added <- data.frame()
+
+for (y in c("Hemoglobin", "RBC")) {
+  r2_full <- summary(lm(reformulate(predictors, y), data = train))$r.squared
+
+  for (p in predictors) {
+    r2_without <- summary(lm(reformulate(setdiff(predictors, p), y), data = train))$r.squared
+    r2_added <- rbind(r2_added,
+                      data.frame(Outcome = y, Predictor = p, R2_Added = r2_full - r2_without))
+  }
+}
+
+# One row per predictor, one column per outcome (Table 1)
+table1 <- r2_added %>%
+  mutate(Predictor = recode(Predictor, Smoker = "Smoker", log_CRP = "Log (CRP)"),
+         R2_Added  = round(R2_Added, 3)) %>%
+  pivot_wider(names_from = Outcome, values_from = R2_Added)
+```
+
+```{r aim1-importance}
+# Random forest variable importance (increase in node purity) for WBC and neutrophils
+rf_importance <- function(y) {
+  rf <- randomForest(reformulate(predictors, y), data = train, ntree = 200, importance = TRUE)
+  data.frame(Variable   = rownames(importance(rf)),
+             Importance = importance(rf)[, "IncNodePurity"])
+}
+
+importance_wbc <- rf_importance("WBC")
+importance_neu <- rf_importance("Neutrophils")
+```
+
+## Aim 2
+
+All nine CBC measurements were standardized to z-scores and clustered with k-means (25 random starts). Total WBC was kept in the clustering to match the proposed set of measurements, even though it is roughly the sum of the differential counts. Solutions with 2 to 12 clusters were compared by average silhouette width, and the number with the highest value was used [9]. Clusters were visualized with PCA and a heatmap of mean z-scores. Stability was assessed by re-running k-means on 50 random 80% subsamples and comparing the assignments to the original clusters using the adjusted Rand index (ARI) [10]. Clusters were then compared on age, BMI, and log CRP (Kruskal-Wallis tests) and on sex, race/ethnicity, smoking, and chronic condition (chi-square tests). Because the clusters were built from the blood data, these p-values were treated as descriptive only.
+
+```{r aim2-kmeans}
+# Participants with complete CBC measurements, standardized to z-scores
+cluster_data <- nhanes_all %>% filter(if_all(all_of(blood_vars), ~ !is.na(.x)))
+blood_scaled <- scale(cluster_data[, blood_vars])
+
+# Average silhouette width for 2 to 12 clusters (higher = better separated)
+blood_dist <- dist(blood_scaled)
+silhouette_scores <- data.frame()
+
+for (k in 2:12) {
+  km  <- kmeans(blood_scaled, centers = k, nstart = 25)
+  sil <- silhouette(km$cluster, blood_dist)
+  silhouette_scores <- rbind(silhouette_scores,
+                             data.frame(Clusters = k, Silhouette = mean(sil[, "sil_width"])))
+}
+
+# Final k-means model with the best number of clusters
+best_k   <- silhouette_scores$Clusters[which.max(silhouette_scores$Silhouette)]
+final_km <- kmeans(blood_scaled, centers = best_k, nstart = 25)
+table(final_km$cluster)
+```
+
+```{r aim2-pca}
+# PCA to draw the clusters in two dimensions
+pca_result   <- prcomp(blood_scaled)
+pca_variance <- round(summary(pca_result)$importance[2, 1:2] * 100, 1)
+
+# Cluster labels and PCA coordinates added to the participant data
+cluster_results <- cluster_data %>%
+  mutate(Cluster = factor(final_km$cluster),
+         PC1     = pca_result$x[, 1],
+         PC2     = pca_result$x[, 2])
+```
+
+```{r aim2-stability}
+# Stability: re-cluster 50 random 80% subsamples and compare with the original
+# clusters using the adjusted Rand index (1 = identical, 0 = random)
+n_reps     <- 50
+ari_values <- numeric(n_reps)
+
+for (i in 1:n_reps) {
+  sample_rows   <- sample(1:nrow(blood_scaled), size = 0.8 * nrow(blood_scaled))
+  sample_km     <- kmeans(blood_scaled[sample_rows, ], centers = best_k, nstart = 10)
+  ari_values[i] <- adjustedRandIndex(final_km$cluster[sample_rows], sample_km$cluster)
+}
+
+mean(ari_values)
+sd(ari_values)
+```
+
+# Results
+
+## Aim 1
+
+After preprocessing, the remaining `r nrow(nhanes_all)` participants' blood composition differed a bit by sex and ethnicity, but most of the differences were small (Figure 1). Males had higher monocyte counts, RBC, and hemoglobin, while females had higher platelet counts and an eosinophil distribution that was more right skewed with a lot of low values. WBC, neutrophils, lymphocytes, and basophils did not look different by sex. Most ethnicity groups looked similar, but Non-Hispanic Black participants had lower WBC, neutrophils, and hemoglobin, Non-Hispanic White participants had higher monocytes, and Non-Hispanic Asian participants had higher eosinophils. These comparisons were visual only and were not tested.
+
+```{r figure1, fig.width=11, fig.height=12, fig.cap="**Figure 1:** Preliminary demographic investigations into blood cell measurements. (A) violin plots of blood composition constituents assessed by sex (male and female), with box plots showing the median and interquartile range. (B) box plots of blood composition constituents assessed by ethnicity."}
+# Long format: one row per participant and measurement
+blood_long <- nhanes_all %>%
+  select(Sex, Race, all_of(blood_vars)) %>%
+  pivot_longer(cols = all_of(blood_vars), names_to = "Measurement", values_to = "Value") %>%
+  filter(!is.na(Value)) %>%
+  mutate(Measurement = factor(Measurement, levels = blood_vars))
+
+# A. By sex
+p_sex <- ggplot(blood_long, aes(x = Sex, y = Value, fill = Sex)) +
+  geom_violin() +
+  geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+  scale_fill_manual(values = sex_colors) +
+  facet_wrap(~Measurement, scales = "free_y", ncol = 5) +
+  labs(x = NULL, y = "Value") +
+  theme(legend.position = "none")
+
+# B. By race/ethnicity
+p_race <- ggplot(blood_long, aes(x = Race, y = Value, fill = Race)) +
+  geom_boxplot(outlier.size = 0.3) +
+  scale_fill_manual(values = race_colors) +
+  facet_wrap(~Measurement, scales = "free_y", ncol = 5) +
+  labs(x = NULL, y = "Value", fill = "Race/Ethnicity") +
+  theme(axis.text.x = element_blank(), legend.position = "bottom")
+
+p_sex / p_race + plot_annotation(tag_levels = "A")
+```
+
+Adding smoking, BMI, and CRP to the demographic variables improved test-set R² for every blood measurement, with the biggest gains for WBC, neutrophils, eosinophils, and basophils (Figure 2A). The random forest performed about the same as the full linear model, so nonlinear effects and interactions did not seem to matter much. The one exception was eosinophils, where the random forest R² was negative, meaning it did worse on the test data than just predicting the mean. RMSE only improved slightly for most outcomes, mainly for WBC and neutrophils (Figure 2B).
+
+```{r figure2, fig.width=12, fig.height=8, fig.cap="**Figure 2:** Performance of models predicting blood measurements on held-out test data (30% of participants). (A) Test-set R² for a linear model with demographics only (age, sex, race/ethnicity), a linear model adding smoking, BMI and log CRP, and a random forest with the same predictors as the full linear model. (B) Test-set RMSE for each outcome and model, in the units of each measurement (10³ cells/µL for WBC, neutrophils, eosinophils, basophils and platelets; 10⁶ cells/µL for RBC; g/dL for hemoglobin)."}
+# A. Test-set R-squared
+p_r2 <- ggplot(performance, aes(x = Outcome, y = R2, fill = Model)) +
+  geom_col(position = "dodge") +
+  geom_hline(yintercept = 0) +
+  scale_fill_manual(values = model_colors) +
+  labs(x = NULL, y = "Test-set R-squared")
+
+# B. Test-set RMSE
+p_rmse <- ggplot(performance, aes(x = Model, y = RMSE, fill = Model)) +
+  geom_col() +
+  scale_fill_manual(values = model_colors) +
+  facet_wrap(~Outcome, scales = "free_y", ncol = 7) +
+  labs(x = NULL, y = "Test-set RMSE") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+
+(p_r2 / p_rmse) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "A") &
+  theme(legend.position = "bottom")
+```
+
+Regarding factor importance, increases in factor R² for the full linear model indicates that sex was the paramount factor when assessing Hemoglobin and RBC count (Table 1). In contrast, when estimating WBC and Neutrophil count, log (CRP) and BMI show greatest importance as denoted by increase in node purity, while smoking status is relatively unimportant (Figure 3).
+
+```{r table1}
+knitr::kable(table1, caption = "**Table 1:** Unique contribution of each predictor to hemoglobin and RBC, measured as the decrease in training-set R² when the predictor is dropped from the full linear model. Sex had the largest contribution for both outcomes. Race/ethnicity is counted as one predictor.")
+```
+
+```{r figure3, fig.width=8, fig.height=7, fig.cap="**Figure 3:** Factor dependent increases in node purity for white blood cells and neutrophils. Assessment of factor importance as a function of node purity, performed on the Random Forest models dedicated to predicting white blood cells and neutrophil count. A larger increase in node purity represents greater factor importance."}
+# Horizontal bar chart of importance, most important variable at the top
+plot_importance <- function(data, title, xlab = NULL) {
+  ggplot(data, aes(x = reorder(Variable, Importance), y = Importance)) +
+    geom_col(fill = "#009E73") +
+    coord_flip() +
+    labs(x = NULL, y = xlab, title = title)
+}
+
+plot_importance(importance_wbc, "White Blood Cells") /
+  plot_importance(importance_neu, "Neutrophils", "Increase in node purity")
+```
+
+## Aim 2
+
+For clustering, the silhouette score was highest at k = `r best_k` (`r round(max(silhouette_scores$Silhouette), 2)`) and dropped at k = 3 and again for larger k, so two clusters were used (Figure 4A) with a resulting Adjusted Rand Index of `r round(mean(ari_values), 4)` from 50 resamples. In the PCA plot the clusters split down the middle of PC1, but with no gap between them and the points looked like one continuous cloud (Figure 4B). The clusters differed most in WBC and then neutrophils, while RBC and hemoglobin barely changed (Figure 4C).
+
+```{r figure4, fig.width=11, fig.height=9, fig.cap="**Figure 4:** Identification of hematological clusters using k-means on standardized CBC measurements. (A) Average silhouette width for 2 to 12 clusters, with the orange point marking the number of clusters selected. (B) Participants plotted on the first two principal components, colored by cluster. Axis labels give the percent of variance explained by each component. (C) Mean standardized value (z-score) of each blood measurement within each cluster, where blue indicates values below the overall mean and orange values above it."}
+# A. Silhouette width by number of clusters
+p_silhouette <- ggplot(silhouette_scores, aes(x = Clusters, y = Silhouette)) +
+  geom_line(color = "grey40") +
+  geom_point(size = 2.5, color = "#0072B2") +
+  geom_point(data = filter(silhouette_scores, Clusters == best_k),
+             size = 4, color = "#D55E00") +
+  scale_x_continuous(breaks = 2:12) +
+  labs(x = "Number of clusters", y = "Average silhouette width")
+
+# B. Clusters on the first two principal components
+p_pca <- ggplot(cluster_results, aes(x = PC1, y = PC2, color = Cluster)) +
+  geom_point(alpha = 0.5, size = 1) +
+  scale_color_manual(values = cluster_colors) +
+  guides(color = guide_legend(override.aes = list(alpha = 1, size = 3))) +
+  labs(x = paste0("PC1 (", pca_variance[1], "% of variance)"),
+       y = paste0("PC2 (", pca_variance[2], "% of variance)"))
+
+# C. Mean z-score of each measurement within each cluster
+cluster_means <- as.data.frame(blood_scaled) %>%
+  mutate(Cluster = cluster_results$Cluster) %>%
+  group_by(Cluster) %>%
+  summarise(across(all_of(blood_vars), mean)) %>%
+  pivot_longer(cols = all_of(blood_vars), names_to = "Measurement", values_to = "Mean_Value") %>%
+  mutate(Measurement = factor(Measurement, levels = blood_vars))
+
+p_heatmap <- ggplot(cluster_means, aes(x = Measurement, y = Cluster, fill = Mean_Value)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(Mean_Value, 2)), size = 3.5) +
+  scale_fill_gradient2(low = "#0072B2", mid = "white", high = "#D55E00",
+                       midpoint = 0, name = "Mean\n(z-score)") +
+  labs(x = NULL, y = "Cluster") +
+  theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 45, hjust = 1))
+
+((p_silhouette | p_pca) / p_heatmap) + plot_annotation(tag_levels = "A")
+```
+
+The clusters differed in age, BMI, log CRP, race/ethnicity, smoking, and chronic conditions, but not sex (Table 2). Cluster 2 had higher BMI and CRP, with both shifted to the right (Figure 5C, D). Non-Hispanic Black participants were more common in cluster 1 and Non-Hispanic White participants in cluster 2, with slightly more Mexican American participants in cluster 2 (Figure 5B). Sex was separated along PC2 but was spread evenly across the two clusters (Figure 5A).
+
+**Table 2:** Characteristics of participants by hematological cluster. Continuous variables are shown as median (interquartile range) and categorical variables as n (%). P-values come from Kruskal-Wallis tests for continuous variables and chi-square tests for categorical variables. Smoking status reflects tobacco use in the previous five days. Any chronic condition indicates self-reported asthma, heart failure, coronary heart disease, heart attack, stroke, COPD, cancer, or diabetes. BMI was calculated from self-reported height and weight, and CRP is shown on the log scale.
+
+```{r table2}
+cluster_results %>%
+  tbl_summary(
+    by      = Cluster,
+    include = c(Age, BMI, log_CRP, Sex, Race, Smoker, Any_Chronic),
+    label   = list(log_CRP ~ "log CRP (mg/L)", Any_Chronic ~ "Any chronic condition"),
+    statistic = list(all_continuous()  ~ "{median} ({p25}, {p75})",
+                     all_categorical() ~ "{n} ({p}%)"),
+    digits  = all_continuous() ~ 1,
+    missing = "no"
+  ) %>%
+  add_p(test = list(all_continuous()  ~ "kruskal.test",
+                    all_categorical() ~ "chisq.test")) %>%
+  bold_labels()
+```
+
+```{r figure5, fig.width=10, fig.height=8, fig.cap="**Figure 5:** Participant characteristics across hematological clusters. (A) Participants on the first two principal components, colored by sex. (B) Proportion of each cluster belonging to each race/ethnicity group. (C, D) Distributions of BMI and log CRP by cluster, with violins showing the density and inner boxplots showing the median and interquartile range."}
+# A. PCA colored by sex
+p_pca_sex <- ggplot(cluster_results, aes(x = PC1, y = PC2, color = Sex)) +
+  geom_point(alpha = 0.5, size = 1) +
+  scale_color_manual(values = sex_colors) +
+  guides(color = guide_legend(override.aes = list(alpha = 1, size = 3)))
+
+# B. Race/ethnicity makeup of each cluster
+p_race_cluster <- ggplot(cluster_results, aes(x = Cluster, fill = Race)) +
+  geom_bar(position = "fill") +
+  scale_fill_manual(values = race_colors) +
+  labs(y = "Proportion", fill = "Race/Ethnicity")
+
+# Violin + boxplot of one variable by cluster (used for C and D)
+plot_by_cluster <- function(variable, ylab) {
+  ggplot(filter(cluster_results, !is.na(.data[[variable]])),
+         aes(x = Cluster, y = .data[[variable]], fill = Cluster)) +
+    geom_violin() +
+    geom_boxplot(width = 0.15, fill = "white", outlier.shape = NA) +
+    scale_fill_manual(values = cluster_colors) +
+    labs(y = ylab) +
+    theme(legend.position = "none")
+}
+
+((p_pca_sex | p_race_cluster) /
+   (plot_by_cluster("BMI", "BMI (kg/m²)") | plot_by_cluster("log_CRP", "log CRP (mg/L)"))) +
+  plot_annotation(tag_levels = "A")
+```
+
+# Discussion
+
+Smoking, BMI, and CRP explained extra variation in white blood cell measures beyond demographics, and the clustering mostly picked up one axis of overall WBC level. For hypothesis 1, sex clearly mattered for RBC and hemoglobin, as expected, and the lifestyle variables helped most for WBC and neutrophils, though smoking was of less importance. This fits earlier work linking inflammation to higher white cell counts [4]. The R² gains were modest, though, so most of the variation is still unexplained, which fits the idea that people have their own stable setpoints [1]. 
+
+The clusters were reproducible but not clearly distinct. The ARI of 0.98 means k-means found nearly the same split in each subsample, but this does not show the groups are real. Cutting any continuous distribution near its middle would also give a stable split, and the low silhouette values (0.26 at k = 2) and the continuous PCA cloud point that way. So hypothesis 2 was supported for reproducibility and for differences in BMI, CRP, smoking, and chronic disease, but not for distinct phenotypes. We also found no clear evidence that the clusters captured relationships hidden in single measurements, since they mostly reflected WBC and neutrophil level, which can be seen from those measures alone. 
+
+The ethnicity pattern, with lower WBC and neutrophils in Non-Hispanic Black participants, matches earlier NHANES work on neutrophil counts [11]. Race is likely a stand-in for ancestry-related and social factors, not a cause on its own, and we cannot separate those here. Still, it supports the point that one population reference range may not fit everyone [2]. 
+
+These results suggest that in the general population, CBC variation is mostly continuous, so discrete phenotype labels may be less useful than individual setpoints estimated from repeated measurements [1]. Part of what looks like normal variation in WBC and neutrophils was linked to smoking, BMI, and CRP, and to race/ethnicity. This is important when a single result is read against one population reference range [2]. Because this was exploratory and cross-sectional, these findings are hypotheses for follow-up and not clinical categories. 
+
+There are several limitations. The data are cross-sectional, so we can't say whether clusters are stable within a person. BMI is self-reported, and smoking only covers the last five days, so former smokers are counted as nonsmokers. Removing participants with any outlier value may have removed people with unusual but real blood profiles. We also did not use NHANES survey weights, so the results do not represent the U.S. population. Finally, the cluster comparison p-values are inflated, as noted above. Future work could use methods that allow overlapping groups (such as Gaussian mixture models), cluster within each sex, or use repeated measurements. 
+
+# References
+
+[1] Foy, B. H., Petherbridge, R., Roth, M. T., et al. (2025). Haematological setpoints are a stable and patient-specific deep phenotype. Nature, 637, 430–438. https://doi.org/10.1038/s41586-024-08264-5.   
+
+[2] Coşkun, A., Sandberg, S., Unsal, I., et al. (2023). Personalized and Population-Based Reference Intervals for 48 Common Clinical Chemistry and Hematology Measurands: A Comparative Study. Clinical Chemistry, 69(9), 1009–1030. https://doi.org/10.1093/clinchem/hvad113.   
+
+[3] Zhou, J., Zhou, N., Liu, Q., et al. (2023). Prevalence of neutropenia in US residents: A population based analysis of NHANES 2011–2018. BMC Public Health, 23, 1254. https://doi.org/10.1186/s12889-023-16141-5.   
+
+[4] Higuchi, T., Omata, F., Tsuchihashi, K., et al. (2016). Current cigarette smoking is a reversible cause of elevated white blood cell count: Cross-sectional and longitudinal studies. Preventive Medicine Reports, 4, 417–422. https://doi.org/10.1016/j.pmedr.2016.08.009.   
+
+[5] Markovich Gordon, M., Moser, A. M., & Rubin, E. (2012). Unsupervised analysis of classical biomedical markers: Robustness and medical relevance of patient clustering using bioinformatics tools. PLOS ONE, 7(3), e29578. https://doi.org/10.1371/journal.pone.0029578  
+
+[6] Murphy, W. G. (2014). The sex difference in haemoglobin levels in adults — Mechanisms, causes, and consequences. Blood Reviews, 28(2), 41–47. https://doi.org/10.1016/j.blre.2013.12.003  
+
+[7] Centers for Disease Control and Prevention (CDC), National Center for Health Statistics. National Health and Nutrition Examination Survey (NHANES). https://www.cdc.gov/nchs/nhanes/  
+
+[8] Breiman, L. Random Forests. Machine Learning 45, 5–32 (2001). https://doi.org/10.1023/A:1010933404324 
+
+[9] Rousseeuw, Peter J. “Silhouettes: A graphical aid to the interpretation and validation of cluster analysis.” Journal of Computational and Applied Mathematics, vol. 20, Nov. 1987, pp. 53–65, https://doi.org/10.1016/0377-0427(87)90125-7. 
+
+[10] Steinley, Douglas. “Properties of the Hubert-arable adjusted Rand index.” Psychological Methods, vol. 9, no. 3, 2004, pp. 386–396, https://doi.org/10.1037/1082-989x.9.3.386.   
+
+[11] Reich, David et al. “Reduced neutrophil count in people of African descent is due to a regulatory variant in the Duffy antigen receptor for chemokines gene.” PLoS genetics vol. 5,1 (2009): e1000360. doi:10.1371/journal.pgen.1000360 
+
